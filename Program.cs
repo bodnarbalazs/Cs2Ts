@@ -12,18 +12,18 @@ namespace Cs2Ts;
 
 class Program
 {
-    static async Task Main(string[] args)
+    static async Task<int> Main(string[] args)
     {
         if (args.Length == 1 && args[0] is "--version" or "-v")
         {
             Console.WriteLine(GetVersion());
-            return;
+            return 0;
         }
 
         if (args.Length == 0 || args.Any(a => a is "--help" or "-h" or "-?"))
         {
             PrintHelp();
-            return;
+            return 0;
         }
 
         string? outputArg = null;
@@ -37,7 +37,7 @@ class Program
                 if (i + 1 >= args.Length)
                 {
                     Console.Error.WriteLine("Error: --regen-hint requires a value.");
-                    return;
+                    return 0;
                 }
                 regenHintLines.AddRange(SplitHintLines(args[++i]));
             }
@@ -53,34 +53,15 @@ class Program
             {
                 Console.Error.WriteLine($"Error: unexpected argument '{a}'.");
                 PrintHelp();
-                return;
+                return 0;
             }
         }
 
         if (outputArg is null)
         {
             PrintHelp();
-            return;
+            return 0;
         }
-
-        var outputRoot = Path.GetFullPath(outputArg);
-        
-        // Clear the target directory if it exists
-        if (Directory.Exists(outputRoot))
-        {
-            Console.WriteLine($"Clearing target directory: {outputRoot}");
-            // First delete all TypeScript files
-            foreach (var file in Directory.GetFiles(outputRoot, "*.ts", SearchOption.AllDirectories))
-            {
-                File.Delete(file);
-                Console.WriteLine($"Deleted file: {file}");
-            }
-            
-            // Then clean up empty directories (bottom-up approach)
-            CleanEmptyDirectories(outputRoot);
-        }
-        
-        Directory.CreateDirectory(outputRoot);
 
         var projectRoot = Directory.GetCurrentDirectory();
         var sourceFiles = Directory.EnumerateFiles(projectRoot, "*.cs", SearchOption.AllDirectories)
@@ -118,6 +99,28 @@ class Program
             }
         }
 
+        if (!TypeScriptGenerator.PrepareClosedHierarchies(compilation))
+            return 1;
+
+        var outputRoot = Path.GetFullPath(outputArg);
+
+        // Clear the target directory if it exists
+        if (Directory.Exists(outputRoot))
+        {
+            Console.WriteLine($"Clearing target directory: {outputRoot}");
+            // First delete all TypeScript files
+            foreach (var file in Directory.GetFiles(outputRoot, "*.ts", SearchOption.AllDirectories))
+            {
+                File.Delete(file);
+                Console.WriteLine($"Deleted file: {file}");
+            }
+
+            // Then clean up empty directories (bottom-up approach)
+            CleanEmptyDirectories(outputRoot);
+        }
+
+        Directory.CreateDirectory(outputRoot);
+
         foreach (var (relativePath, types, model) in outputFiles)
         {
             var combinedContent = TypeScriptGenerator.GenerateFile(types, model, relativePath);
@@ -133,6 +136,7 @@ class Program
 
         Console.WriteLine("TypeScript generation completed successfully.");
         CleanEmptyDirectories(outputRoot);
+        return 0;
     }
 
     static string GetVersion()

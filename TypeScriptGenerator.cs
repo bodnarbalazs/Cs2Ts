@@ -43,13 +43,20 @@ internal static class TypeScriptGenerator
         Value = 2
     }
 
+    private readonly record struct LocalImport(string Name, string? Path = null, string? Alias = null);
+    private sealed record ExportedType(string Name, string Path);
+
     // Track imports needed for each file (type-only vs value usage)
-    private static readonly Dictionary<string, Dictionary<string, ImportUsage>> ImportsNeeded = new();
+    private static readonly Dictionary<string, Dictionary<LocalImport, ImportUsage>> ImportsNeeded = new();
     // Track React imports needed for each file (type-only vs value usage)
     private static readonly Dictionary<string, Dictionary<string, ImportUsage>> ReactImportsNeeded = new();
     // Map type name -> relative path (without extension) where it is declared
     private static readonly Dictionary<string, string> TypeDeclarationPaths = new();
-    private static readonly Dictionary<INamedTypeSymbol, string> ExportedTypeNames = new(SymbolEqualityComparer.Default);
+    private static readonly Dictionary<INamedTypeSymbol, ExportedType> ExportedTypes = new(SymbolEqualityComparer.Default);
+    private static readonly Dictionary<INamedTypeSymbol, ExportedType> ClosedInterfaces = new(SymbolEqualityComparer.Default);
+    private static readonly HashSet<(string Path, string Name)> ClosedInterfaceDeclarations = new();
+    private static readonly Dictionary<INamedTypeSymbol, List<INamedTypeSymbol>> DerivedTypes = new(SymbolEqualityComparer.Default);
+    private static readonly HashSet<INamedTypeSymbol> WarnedMissingCases = new(SymbolEqualityComparer.Default);
     private static readonly TextInfo InvariantTextInfo = CultureInfo.InvariantCulture.TextInfo;
 
     // Type hints to carry expected wire-format metadata into generated TS without performing any runtime translation.
@@ -62,30 +69,51 @@ internal static class TypeScriptGenerator
         { "System.TimeSpan", "Duration in milliseconds" }
     };
 
-    private static void MarkImport(Dictionary<string, Dictionary<string, ImportUsage>> store, string fileKey, string symbolName, ImportUsage usage)
+    private static void MarkImport<T>(Dictionary<string, Dictionary<T, ImportUsage>> store, string fileKey, T import, ImportUsage usage)
+        where T : notnull
     {
         if (!store.TryGetValue(fileKey, out var perFile))
         {
-            perFile = new Dictionary<string, ImportUsage>(StringComparer.Ordinal);
+            perFile = new Dictionary<T, ImportUsage>();
             store[fileKey] = perFile;
         }
 
-        if (perFile.TryGetValue(symbolName, out var existing))
-        {
-            perFile[symbolName] = existing | usage;
-        }
-        else
-        {
-            perFile[symbolName] = usage;
-        }
+        perFile[import] = perFile.GetValueOrDefault(import) | usage;
     }
 
-    private static void MarkLocalImport(string fileKey, string typeName, ImportUsage usage) =>
-        MarkImport(ImportsNeeded, fileKey, typeName, usage);
+    private static string MarkLocalImport(string fileKey, string name, ImportUsage usage)
+    {
+        var filePath = PathWithoutExtension(fileKey);
+        var alias = ClosedInterfaceDeclarations.Contains((filePath, name)) &&
+            TypeDeclarationPaths.TryGetValue(name, out var path) && path != filePath
+            ? GetUnusedImportAlias(name + "FromSource")
+            : null;
+        MarkImport(ImportsNeeded, fileKey, new LocalImport(name, Alias: alias), usage);
+        return alias ?? name;
+    }
+
+    private static string MarkClosedInterfaceImport(string fileKey, ExportedType closedInterface)
+    {
+        if (closedInterface.Path == PathWithoutExtension(fileKey))
+            return closedInterface.Name;
+
+        var alias = TypeDeclarationPaths.ContainsKey(closedInterface.Name)
+            ? GetUnusedImportAlias(closedInterface.Name + "FromClosed")
+            : null;
+        MarkImport(ImportsNeeded, fileKey, new LocalImport(closedInterface.Name, closedInterface.Path, alias), ImportUsage.Type);
+        return alias ?? closedInterface.Name;
+    }
+
+    private static string GetUnusedImportAlias(string name)
+    {
+        while (TypeDeclarationPaths.ContainsKey(name))
+            name += "_";
+        return name;
+    }
 
     private static void MarkReactImport(string fileKey, string symbolName, ImportUsage usage) =>
         MarkImport(ReactImportsNeeded, fileKey, symbolName, usage);
-    
+
     public static void RegisterType(BaseTypeDeclarationSyntax node, SemanticModel semanticModel, string relativePath)
     {
         var name = node.Identifier.Text;
@@ -93,27 +121,64 @@ internal static class TypeScriptGenerator
         TypeDeclarationPaths[name] = path;
 
         if (semanticModel.GetDeclaredSymbol(node) is INamedTypeSymbol symbol)
+            ExportedTypes[symbol] = new ExportedType(name, path);
+    }
+
+    public static bool PrepareClosedHierarchies(Compilation compilation)
+    {
+        var closedTypes = ExportedTypes.Keys.Where(type => type.IsClosed).ToArray();
+        var genericTypes = closedTypes.Where(type => type.IsGenericType).ToArray();
+        foreach (var type in genericTypes)
+            Console.Error.WriteLine($"Error: Generic closed type '{type.ToDisplayString()}' is not supported.");
+
+        if (genericTypes.Length != 0)
+            return false;
+
+        if (closedTypes.Length == 0)
+            return true;
+
+        var declarations = ExportedTypes.Values.Select(type => (type.Path, type.Name)).ToHashSet();
+        foreach (var type in closedTypes)
         {
-            ExportedTypeNames[symbol] = name;
-            if (symbol.IsClosed)
-                TypeDeclarationPaths[name + "Base"] = path;
+            var export = ExportedTypes[type];
+            var stem = export.Name;
+            while (!declarations.Add((export.Path, stem + "Base")))
+                stem += "Closed";
+
+            var closedInterface = new ExportedType(stem + "Base", export.Path);
+            ClosedInterfaces.Add(type, closedInterface);
+            ClosedInterfaceDeclarations.Add((closedInterface.Path, closedInterface.Name));
         }
+
+        foreach (var type in compilation.GetSymbolsWithName(_ => true, SymbolFilter.Type).OfType<INamedTypeSymbol>())
+        {
+            if (type.BaseType is not { OriginalDefinition: var parent })
+                continue;
+
+            if (!DerivedTypes.TryGetValue(parent, out var children))
+            {
+                children = new List<INamedTypeSymbol>();
+                DerivedTypes.Add(parent, children);
+            }
+            children.Add(type);
+        }
+
+        return true;
     }
 
     private static string PathWithoutExtension(string path) =>
         System.IO.Path.ChangeExtension(path.Replace('\\', '/'), null)!;
 
-    private static string? GetClosedInterfaceName(ITypeSymbol? symbol) =>
-        symbol is INamedTypeSymbol { IsClosed: true } namedType &&
-        ExportedTypeNames.TryGetValue(namedType.OriginalDefinition, out var name)
-            ? name + "Base"
+    private static ExportedType? GetClosedInterface(ITypeSymbol? symbol) =>
+        symbol is INamedTypeSymbol { IsClosed: true } namedType
+            ? ClosedInterfaces.GetValueOrDefault(namedType.OriginalDefinition)
             : null;
 
     private static bool IsInClosedHierarchy(INamedTypeSymbol? symbol)
     {
         for (var ancestor = symbol; ancestor != null; ancestor = ancestor.BaseType)
         {
-            if (GetClosedInterfaceName(ancestor) != null)
+            if (GetClosedInterface(ancestor) != null)
                 return true;
         }
 
@@ -137,7 +202,7 @@ internal static class TypeScriptGenerator
             if (!sharedImports)
             {
                 // Preserve the per-declaration import layout for existing files.
-                ImportsNeeded[fileKey].Remove(node.Identifier.Text);
+                ImportsNeeded[fileKey].Remove(new LocalImport(node.Identifier.Text));
                 content = AddImports(content, fileKey);
             }
 
@@ -150,20 +215,16 @@ internal static class TypeScriptGenerator
             return result;
 
         var filePath = PathWithoutExtension(fileKey);
-        var localNames = ImportsNeeded[fileKey].Keys
-            .Where(name => TypeDeclarationPaths.TryGetValue(name, out var path) && path == filePath)
-            .ToArray();
-        foreach (var name in localNames)
-        {
-            ImportsNeeded[fileKey].Remove(name);
-        }
+        var localImports = ImportsNeeded[fileKey].Keys.Where(import => GetImportPath(import) == filePath).ToArray();
+        foreach (var import in localImports)
+            ImportsNeeded[fileKey].Remove(import);
 
         return AddImports(result, fileKey).Trim();
     }
 
     private static void ResetImports(string fileKey)
     {
-        ImportsNeeded[fileKey] = new Dictionary<string, ImportUsage>(StringComparer.Ordinal);
+        ImportsNeeded[fileKey] = new Dictionary<LocalImport, ImportUsage>();
         ReactImportsNeeded[fileKey] = new Dictionary<string, ImportUsage>(StringComparer.Ordinal);
     }
 
@@ -186,10 +247,13 @@ internal static class TypeScriptGenerator
         if (ImportsNeeded[fileKey].Count > 0)
         {
             var importSb = new StringBuilder();
-            foreach (var import in ImportsNeeded[fileKey].OrderBy(kvp => kvp.Key, StringComparer.Ordinal))
+            foreach (var import in ImportsNeeded[fileKey]
+                .OrderBy(kvp => kvp.Key.Name, StringComparer.Ordinal)
+                .ThenBy(kvp => kvp.Key.Alias, StringComparer.Ordinal))
             {
-                var importName = import.Key;
-                var importPath = BuildRelativeImportPath(fileKey, importName);
+                var importName = import.Key.Alias == null ? import.Key.Name : $"{import.Key.Name} as {import.Key.Alias}";
+                var path = GetImportPath(import.Key);
+                var importPath = path == null ? "./" + import.Key.Name : BuildRelativeImportPath(fileKey, path);
                 var usage = import.Value;
                 var importKeyword = (usage & ImportUsage.Value) != 0 ? "import" : "import type";
                 importSb.AppendLine($"{importKeyword} {{ {importName} }} from '{importPath}';");
@@ -280,7 +344,7 @@ internal static class TypeScriptGenerator
     private static string GenerateInterface(TypeDeclarationSyntax node, string fileKey, SemanticModel semanticModel)
     {
         var typeSymbol = semanticModel.GetDeclaredSymbol(node);
-        var closedInterface = GetClosedInterfaceName(typeSymbol);
+        var closedInterface = GetClosedInterface(typeSymbol);
         var inClosedHierarchy = closedInterface != null || IsInClosedHierarchy(typeSymbol?.BaseType);
         var properties = inClosedHierarchy
             ? node.Members.OfType<PropertyDeclarationSyntax>()
@@ -288,85 +352,78 @@ internal static class TypeScriptGenerator
         var sb = new StringBuilder();
         var typeDocComment = GetJsDocComment(typeSymbol);
         if (!string.IsNullOrWhiteSpace(typeDocComment))
-        {
             sb.AppendLine(typeDocComment);
-        }
 
         var inheritance = GenerateInheritance(node, fileKey, semanticModel, inClosedHierarchy);
-        sb.AppendLine($"export interface {closedInterface ?? node.Identifier.Text}{inheritance} {{");
-        
-        foreach (var prop in properties)
+        sb.AppendLine($"export interface {closedInterface?.Name ?? node.Identifier.Text}{inheritance} {{");
+
+        if (inClosedHierarchy && node is RecordDeclarationSyntax { ParameterList: { } parameters })
         {
-            var name = ToCamelCase(prop.Identifier.Text);
-
-            string typeTs;
-            ExpressionSyntax? constantExpression = null;
-
-            // Check for special attributes on the property
-            bool hasReactNodeAttribute = HasAttribute(prop.AttributeLists, "ReactNode");
-            bool hasHtmlElementAttribute = HasAttribute(prop.AttributeLists, "HtmlElement");
-
-            if (prop.ExpressionBody != null) // e.g. public T Prop => expression;
+            foreach (var parameter in parameters.Parameters)
             {
-                constantExpression = prop.ExpressionBody.Expression;
-            }
-            else if (prop.AccessorList != null) // e.g. public T Prop { get => expression; }
-            {
-                var getter = prop.AccessorList.Accessors
-                    .FirstOrDefault(acc => acc.IsKind(SyntaxKind.GetAccessorDeclaration) && acc.ExpressionBody != null);
-                if (getter != null && getter.ExpressionBody != null)
+                // A positional parameter can match an explicitly declared or inherited property.
+                var property = typeSymbol!.GetMembers(parameter.Identifier.ValueText).OfType<IPropertySymbol>()
+                    .FirstOrDefault(member => member.DeclaringSyntaxReferences.Any(reference =>
+                        reference.SyntaxTree == parameter.SyntaxTree && reference.Span == parameter.Span));
+                if (property != null && parameter.Type is { } type)
                 {
-                    constantExpression = getter.ExpressionBody.Expression;
+                    var attributes = parameter.AttributeLists.Where(list => list.Target?.Identifier.ValueText == "property");
+                    AppendProperty(parameter.Identifier, type, attributes, property);
                 }
             }
+        }
 
-            if (constantExpression != null)
-            {
-                string? literalType = TryGetLiteralTypeTs(constantExpression, fileKey, semanticModel);
-                if (literalType != null)
-                {
-                    typeTs = literalType;
-                }
-                else
-                {
-                    // Fallback if expression is too complex or not a recognized literal/enum
-                    typeTs = MapType(prop.Type, fileKey);
-                }
-            }
-            else
-            {
-                // Standard property (get; set; or get with block body)
-                typeTs = MapType(prop.Type, fileKey);
-            }
-            
-            if (hasReactNodeAttribute)
+        foreach (var property in properties)
+        {
+            var expression = property.ExpressionBody?.Expression ?? property.AccessorList?.Accessors
+                .FirstOrDefault(accessor => accessor.IsKind(SyntaxKind.GetAccessorDeclaration) && accessor.ExpressionBody != null)
+                ?.ExpressionBody?.Expression;
+            AppendProperty(property.Identifier, property.Type, property.AttributeLists,
+                semanticModel.GetDeclaredSymbol(property), expression);
+        }
+
+        sb.AppendLine("}");
+        if (closedInterface != null)
+            AppendClosedUnion(sb, typeSymbol!, node.Identifier.Text, fileKey);
+        return sb.ToString();
+
+        void AppendProperty(SyntaxToken identifier, TypeSyntax type, IEnumerable<AttributeListSyntax> attributes,
+            ISymbol? property, ExpressionSyntax? expression = null)
+        {
+            var name = ToCamelCase(identifier.Text);
+            if (inClosedHierarchy && GetJsonPropertyName(attributes, semanticModel) is { } jsonName)
+                name = IsValidTsIdentifier(jsonName) ? jsonName : System.Text.Json.JsonSerializer.Serialize(jsonName);
+
+            var literalType = expression == null ? null : TryGetLiteralTypeTs(expression, fileKey, semanticModel);
+            var typeTs = literalType ?? MapType(type, fileKey);
+            if (HasAttribute(attributes, "ReactNode"))
             {
                 typeTs = "ReactNode";
                 MarkReactImport(fileKey, "ReactNode", ImportUsage.Type);
             }
-            else if (hasHtmlElementAttribute)
+            else if (HasAttribute(attributes, "HtmlElement"))
             {
                 typeTs = "HTMLElement";
             }
 
-            var propertySymbol = semanticModel.GetDeclaredSymbol(prop);
-            var propertyDocComment = GetJsDocComment(propertySymbol);
-            var hintLines = GetTypeHintLines(prop.Type);
-            var mergedDoc = MergeJsDoc(propertyDocComment, hintLines);
+            var mergedDoc = MergeJsDoc(GetJsDocComment(property), GetTypeHintLines(type));
             if (!string.IsNullOrWhiteSpace(mergedDoc))
-            {
                 sb.AppendLine(IndentJsDoc(mergedDoc, "  "));
-            }
-            
+
             sb.AppendLine($"  {name}: {typeTs};");
         }
-        
-        sb.AppendLine("}");
-        if (closedInterface != null)
-        {
-            AppendClosedUnion(sb, typeSymbol!, node.Identifier.Text, fileKey);
-        }
-        return sb.ToString();
+    }
+
+    private static string? GetJsonPropertyName(IEnumerable<AttributeListSyntax> attributes, SemanticModel semanticModel)
+    {
+        var rename = attributes.Where(list => list.Target == null || list.Target.Identifier.ValueText == "property")
+            .SelectMany(list => list.Attributes)
+            .FirstOrDefault(attribute => attribute.Name.GetLastToken().ValueText is "JsonPropertyName" or "JsonPropertyNameAttribute");
+        if (rename?.ArgumentList?.Arguments is not [{ Expression: var expression }])
+            return null;
+
+        var name = semanticModel.GetConstantValue(expression);
+        return name.HasValue ? name.Value as string : null;
     }
 
     private static string GenerateInheritance(BaseTypeDeclarationSyntax node, string fileKey,
@@ -383,10 +440,11 @@ internal static class TypeScriptGenerator
         foreach (var baseType in baseList.Types)
         {
             var syntax = baseType.Type;
-            var closedInterface = inClosedHierarchy ? GetClosedInterfaceName(semanticModel.GetTypeInfo(syntax).Type) : null;
-            var name = closedInterface ?? syntax.ToString();
+            var closedInterface = inClosedHierarchy ? GetClosedInterface(semanticModel.GetTypeInfo(syntax).Type) : null;
+            var name = closedInterface == null
+                ? MarkLocalImport(fileKey, syntax.ToString(), ImportUsage.Type)
+                : MarkClosedInterfaceImport(fileKey, closedInterface);
             baseTypeNames.Add(name);
-            MarkLocalImport(fileKey, name, ImportUsage.Type);
         }
 
         return $" extends {string.Join(", ", baseTypeNames)}";
@@ -394,12 +452,11 @@ internal static class TypeScriptGenerator
 
     private static void AppendClosedUnion(StringBuilder sb, INamedTypeSymbol symbol, string name, string fileKey)
     {
-        var cases = GetClosedUnionCases(symbol).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-        foreach (var caseName in cases)
-        {
-            MarkLocalImport(fileKey, caseName, ImportUsage.Type);
-        }
-
+        var cases = GetClosedUnionCases(symbol)
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .Select(caseName => MarkLocalImport(fileKey, caseName, ImportUsage.Type))
+            .ToArray();
         var union = cases.Length > 0 ? string.Join(" | ", cases) : "never";
         sb.AppendLine();
         sb.AppendLine($"export type {name} = {union};");
@@ -415,15 +472,17 @@ internal static class TypeScriptGenerator
 
         if (namedType.IsAbstract)
         {
-            return ExportedTypeNames.Keys
-                .Where(candidate => SymbolEqualityComparer.Default.Equals(
-                    candidate.BaseType?.OriginalDefinition, namedType.OriginalDefinition))
-                .SelectMany(GetClosedUnionCases);
+            return DerivedTypes.TryGetValue(namedType.OriginalDefinition, out var children)
+                ? children.SelectMany(GetClosedUnionCases)
+                : [];
         }
 
-        return ExportedTypeNames.TryGetValue(namedType.OriginalDefinition, out var name)
-            ? [name]
-            : [];
+        if (ExportedTypes.TryGetValue(namedType.OriginalDefinition, out var exported))
+            return [exported.Name];
+
+        if (WarnedMissingCases.Add(namedType.OriginalDefinition))
+            Console.Error.WriteLine($"Warning: {namedType.ToDisplayString()} is missing [ConvertToTs] and was omitted from the closed union.");
+        return [];
     }
 
     private static string GenerateEnum(EnumDeclarationSyntax en, SemanticModel semanticModel)
@@ -566,7 +625,7 @@ internal static class TypeScriptGenerator
         else if (!typeString.Contains('.') && char.IsUpper(typeString[0]))
         {
             // Add to imports if it's a custom type (starts with uppercase and not a primitive)
-            MarkLocalImport(fileKey, typeString, ImportUsage.Type);
+            typeString = MarkLocalImport(fileKey, typeString, ImportUsage.Type);
         }
 
         if (isArray) typeString += "[]";
@@ -574,7 +633,7 @@ internal static class TypeScriptGenerator
         return isNullable ? $"{typeString} | null" : typeString;
     }
 
-    private static bool HasAttribute(SyntaxList<AttributeListSyntax> attributeLists, string attributeName)
+    private static bool HasAttribute(IEnumerable<AttributeListSyntax> attributeLists, string attributeName)
     {
         foreach (var attributeList in attributeLists)
         {
@@ -590,15 +649,12 @@ internal static class TypeScriptGenerator
         return false;
     }
 
-    // Calculate relative import path between current file and the file where the imported type is declared
-    private static string BuildRelativeImportPath(string currentFilePath, string importTypeName)
-    {
-        if(!TypeDeclarationPaths.TryGetValue(importTypeName, out var importPath))
-        {
-            // Fallback: same directory
-            return "./" + importTypeName;
-        }
+    private static string? GetImportPath(LocalImport import) =>
+        import.Path ?? TypeDeclarationPaths.GetValueOrDefault(import.Name);
 
+    // Calculate relative import path between current file and the file where the imported type is declared
+    private static string BuildRelativeImportPath(string currentFilePath, string importPath)
+    {
         // Remove extension from current file path
         var currentDir = System.IO.Path.GetDirectoryName(currentFilePath)?.Replace('\\','/') ?? string.Empty;
         var targetPath = importPath.Replace('\\','/');
@@ -651,7 +707,7 @@ internal static class TypeScriptGenerator
                 if (TypeDeclarationPaths.ContainsKey(enumTypeName))
                 {
                     // `typeof Enum.Member` needs a value import under `verbatimModuleSyntax`
-                    MarkLocalImport(fileKey, enumTypeName, ImportUsage.Value);
+                    enumTypeName = MarkLocalImport(fileKey, enumTypeName, ImportUsage.Value);
                 }
                 return $"typeof {enumTypeName}.{enumMemberName}";
             }
@@ -686,7 +742,7 @@ internal static class TypeScriptGenerator
 
                 if (TypeDeclarationPaths.ContainsKey(enumTypeName))
                 {
-                    MarkLocalImport(fileKey, enumTypeName, ImportUsage.Value);
+                    enumTypeName = MarkLocalImport(fileKey, enumTypeName, ImportUsage.Value);
                 }
                 return $"{enumTypeName}.{enumMemberName}";
             }
