@@ -6,7 +6,11 @@ public sealed class ConvertToTsAttribute : System.Attribute { }
 public sealed class HtmlElementAttribute : System.Attribute { }
 
 [ConvertToTs]
-public closed record Shape(string Label);
+public closed record Shape(string Label)
+{
+    [JsonPropertyName("legs-count")]
+    public int Legs { get; init; }
+}
 
 [ConvertToTs]
 public sealed record Circle(
@@ -17,4 +21,11 @@ public sealed record Circle(
     int Count) : Shape(Label)
 {
     public int Count { get; init; } = Count;
+}
+
+[ConvertToTs]
+public record PlainShape
+{
+    [JsonPropertyName("legs-count")]
+    public int Legs { get; init; }
 }

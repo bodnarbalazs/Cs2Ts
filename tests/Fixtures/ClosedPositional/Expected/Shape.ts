@@ -2,13 +2,18 @@
 // Do not edit as it will be overwritten
 export interface ShapeBase {
   label: string;
+  legs: number;
 }
 
 export type Shape = Circle;
 
 export interface Circle extends ShapeBase {
   radius: number;
-  "display-label": string | null;
+  displayLabel: string | null;
   element: HTMLElement;
   count: number;
+}
+
+export interface PlainShape {
+  legs: number;
 }

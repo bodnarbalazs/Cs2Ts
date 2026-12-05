@@ -390,10 +390,6 @@ internal static class TypeScriptGenerator
         void AppendProperty(SyntaxToken identifier, TypeSyntax type, IEnumerable<AttributeListSyntax> attributes,
             ISymbol? property, ExpressionSyntax? expression = null)
         {
-            var name = ToCamelCase(identifier.Text);
-            if (inClosedHierarchy && GetJsonPropertyName(attributes, semanticModel) is { } jsonName)
-                name = IsValidTsIdentifier(jsonName) ? jsonName : System.Text.Json.JsonSerializer.Serialize(jsonName);
-
             var literalType = expression == null ? null : TryGetLiteralTypeTs(expression, fileKey, semanticModel);
             var typeTs = literalType ?? MapType(type, fileKey);
             if (HasAttribute(attributes, "ReactNode"))
@@ -410,20 +406,8 @@ internal static class TypeScriptGenerator
             if (!string.IsNullOrWhiteSpace(mergedDoc))
                 sb.AppendLine(IndentJsDoc(mergedDoc, "  "));
 
-            sb.AppendLine($"  {name}: {typeTs};");
+            sb.AppendLine($"  {ToCamelCase(identifier.Text)}: {typeTs};");
         }
-    }
-
-    private static string? GetJsonPropertyName(IEnumerable<AttributeListSyntax> attributes, SemanticModel semanticModel)
-    {
-        var rename = attributes.Where(list => list.Target == null || list.Target.Identifier.ValueText == "property")
-            .SelectMany(list => list.Attributes)
-            .FirstOrDefault(attribute => attribute.Name.GetLastToken().ValueText is "JsonPropertyName" or "JsonPropertyNameAttribute");
-        if (rename?.ArgumentList?.Arguments is not [{ Expression: var expression }])
-            return null;
-
-        var name = semanticModel.GetConstantValue(expression);
-        return name.HasValue ? name.Value as string : null;
     }
 
     private static string GenerateInheritance(BaseTypeDeclarationSyntax node, string fileKey,
