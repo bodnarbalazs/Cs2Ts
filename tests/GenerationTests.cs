@@ -10,6 +10,9 @@ public sealed class GenerationTests
     [Fact]
     public Task TypesWithoutClosedMatchVersion124ByteForByte() => AssertFixture("Version124");
 
+    [Fact]
+    public Task ClosedClassesAndRecordsEmitFlattenedUnions() => AssertFixture("Closed");
+
     private static async Task AssertFixture(string fixtureName)
     {
         var fixtureRoot = typeof(GenerationTests).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()

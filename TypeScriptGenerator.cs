@@ -49,6 +49,7 @@ internal static class TypeScriptGenerator
     private static readonly Dictionary<string, Dictionary<string, ImportUsage>> ReactImportsNeeded = new();
     // Map type name -> relative path (without extension) where it is declared
     private static readonly Dictionary<string, string> TypeDeclarationPaths = new();
+    private static readonly Dictionary<INamedTypeSymbol, string> ExportedTypeNames = new(SymbolEqualityComparer.Default);
     private static readonly TextInfo InvariantTextInfo = CultureInfo.InvariantCulture.TextInfo;
 
     // Type hints to carry expected wire-format metadata into generated TS without performing any runtime translation.
@@ -85,22 +86,89 @@ internal static class TypeScriptGenerator
     private static void MarkReactImport(string fileKey, string symbolName, ImportUsage usage) =>
         MarkImport(ReactImportsNeeded, fileKey, symbolName, usage);
     
-    // Allows program to register all type names and their output paths before generation
-    public static void RegisterType(string typeName, string relativePath)
+    public static void RegisterType(BaseTypeDeclarationSyntax node, SemanticModel semanticModel, string relativePath)
     {
-        var key = relativePath.Replace('\\','/');
-        var noExt = System.IO.Path.ChangeExtension(key, null)?.Replace('\\','/') ?? key;
-        TypeDeclarationPaths[typeName] = noExt;
+        var name = node.Identifier.Text;
+        var path = PathWithoutExtension(relativePath);
+        TypeDeclarationPaths[name] = path;
+
+        if (semanticModel.GetDeclaredSymbol(node) is INamedTypeSymbol symbol)
+        {
+            ExportedTypeNames[symbol] = name;
+            if (symbol.IsClosed)
+                TypeDeclarationPaths[name + "Base"] = path;
+        }
     }
 
-    public static string Generate(BaseTypeDeclarationSyntax node, SyntaxTree tree, SemanticModel semanticModel, string relativePath)
+    private static string PathWithoutExtension(string path) =>
+        System.IO.Path.ChangeExtension(path.Replace('\\', '/'), null)!;
+
+    private static string? GetClosedInterfaceName(ITypeSymbol? symbol) =>
+        symbol is INamedTypeSymbol { IsClosed: true } namedType &&
+        ExportedTypeNames.TryGetValue(namedType.OriginalDefinition, out var name)
+            ? name + "Base"
+            : null;
+
+    private static bool IsInClosedHierarchy(INamedTypeSymbol? symbol)
     {
-        // Clear imports for this file
-        var fileKey = relativePath.Replace('\\','/');
+        for (var ancestor = symbol; ancestor != null; ancestor = ancestor.BaseType)
+        {
+            if (GetClosedInterfaceName(ancestor) != null)
+                return true;
+        }
+
+        return false;
+    }
+
+    public static string GenerateFile(BaseTypeDeclarationSyntax[] nodes, SemanticModel semanticModel, string relativePath)
+    {
+        var fileKey = relativePath.Replace('\\', '/');
+        var sharedImports = nodes.Any(node => IsInClosedHierarchy(semanticModel.GetDeclaredSymbol(node)));
+        if (sharedImports)
+            ResetImports(fileKey);
+
+        var snippets = new List<string>();
+        foreach (var node in nodes)
+        {
+            if (!sharedImports)
+                ResetImports(fileKey);
+
+            var content = GenerateDeclaration(node, fileKey, semanticModel);
+            if (!sharedImports)
+            {
+                // Preserve the per-declaration import layout for existing files.
+                ImportsNeeded[fileKey].Remove(node.Identifier.Text);
+                content = AddImports(content, fileKey);
+            }
+
+            if (!string.IsNullOrWhiteSpace(content))
+                snippets.Add(content.Trim());
+        }
+
+        var result = string.Join(Environment.NewLine + Environment.NewLine, snippets);
+        if (!sharedImports)
+            return result;
+
+        var filePath = PathWithoutExtension(fileKey);
+        var localNames = ImportsNeeded[fileKey].Keys
+            .Where(name => TypeDeclarationPaths.TryGetValue(name, out var path) && path == filePath)
+            .ToArray();
+        foreach (var name in localNames)
+        {
+            ImportsNeeded[fileKey].Remove(name);
+        }
+
+        return AddImports(result, fileKey).Trim();
+    }
+
+    private static void ResetImports(string fileKey)
+    {
         ImportsNeeded[fileKey] = new Dictionary<string, ImportUsage>(StringComparer.Ordinal);
         ReactImportsNeeded[fileKey] = new Dictionary<string, ImportUsage>(StringComparer.Ordinal);
-        
-        var result = node switch
+    }
+
+    private static string GenerateDeclaration(BaseTypeDeclarationSyntax node, string fileKey, SemanticModel semanticModel) =>
+        node switch
         {
             ClassDeclarationSyntax cls => cls.Modifiers.Any(SyntaxKind.StaticKeyword)
                 ? GenerateStaticClassConstants(cls, fileKey, semanticModel)
@@ -112,9 +180,8 @@ internal static class TypeScriptGenerator
             _ => string.Empty
         };
 
-        // Remove self-import to avoid importing the type from its own file
-        ImportsNeeded[fileKey].Remove(node.Identifier.Text);
-        
+    private static string AddImports(string result, string fileKey)
+    {
         // Add imports if needed
         if (ImportsNeeded[fileKey].Count > 0)
         {
@@ -210,38 +277,23 @@ internal static class TypeScriptGenerator
         return string.Join(System.Environment.NewLine + System.Environment.NewLine, exportBlocks);
     }
 
-    private static string GenerateInterface(BaseTypeDeclarationSyntax node, string fileKey, SemanticModel semanticModel)
+    private static string GenerateInterface(TypeDeclarationSyntax node, string fileKey, SemanticModel semanticModel)
     {
-        var properties = node.DescendantNodes().OfType<PropertyDeclarationSyntax>();
-        var sb = new StringBuilder();
-
         var typeSymbol = semanticModel.GetDeclaredSymbol(node);
+        var closedInterface = GetClosedInterfaceName(typeSymbol);
+        var inClosedHierarchy = closedInterface != null || IsInClosedHierarchy(typeSymbol?.BaseType);
+        var properties = inClosedHierarchy
+            ? node.Members.OfType<PropertyDeclarationSyntax>()
+            : node.DescendantNodes().OfType<PropertyDeclarationSyntax>();
+        var sb = new StringBuilder();
         var typeDocComment = GetJsDocComment(typeSymbol);
         if (!string.IsNullOrWhiteSpace(typeDocComment))
         {
             sb.AppendLine(typeDocComment);
         }
-        
-        // Handle inheritance
-        var baseTypes = GetBaseTypes(node);
-        string inheritance = string.Empty;
-        
-        if (baseTypes.Count > 0)
-        {
-            var baseTypeNames = new List<string>();
-            foreach (var baseType in baseTypes)
-            {
-                var typeName = baseType.ToString();
-                baseTypeNames.Add(typeName);
-                
-                // Add import for base type
-                MarkLocalImport(fileKey, typeName, ImportUsage.Type);
-            }
-            
-            inheritance = $" extends {string.Join(", ", baseTypeNames)}";
-        }
-        
-        sb.AppendLine($"export interface {node.Identifier.Text}{inheritance} {{");
+
+        var inheritance = GenerateInheritance(node, fileKey, semanticModel, inClosedHierarchy);
+        sb.AppendLine($"export interface {closedInterface ?? node.Identifier.Text}{inheritance} {{");
         
         foreach (var prop in properties)
         {
@@ -310,30 +362,68 @@ internal static class TypeScriptGenerator
         }
         
         sb.AppendLine("}");
+        if (closedInterface != null)
+        {
+            AppendClosedUnion(sb, typeSymbol!, node.Identifier.Text, fileKey);
+        }
         return sb.ToString();
     }
 
-    private static List<TypeSyntax> GetBaseTypes(BaseTypeDeclarationSyntax node)
+    private static string GenerateInheritance(BaseTypeDeclarationSyntax node, string fileKey,
+        SemanticModel semanticModel, bool inClosedHierarchy)
     {
-        var baseTypes = new List<TypeSyntax>();
-        
-        if (node is ClassDeclarationSyntax classDecl && classDecl.BaseList != null)
+        if (node.BaseList is not { } baseList || baseList.Types.Count == 0)
+            return string.Empty;
+
+        if (node is not (ClassDeclarationSyntax or InterfaceDeclarationSyntax) &&
+            !(inClosedHierarchy && node is RecordDeclarationSyntax))
+            return string.Empty;
+
+        var baseTypeNames = new List<string>();
+        foreach (var baseType in baseList.Types)
         {
-            foreach (var baseType in classDecl.BaseList.Types)
-            {
-                // Always add the base type, whether it's a class or an interface
-                baseTypes.Add(baseType.Type);
-            }
+            var syntax = baseType.Type;
+            var closedInterface = inClosedHierarchy ? GetClosedInterfaceName(semanticModel.GetTypeInfo(syntax).Type) : null;
+            var name = closedInterface ?? syntax.ToString();
+            baseTypeNames.Add(name);
+            MarkLocalImport(fileKey, name, ImportUsage.Type);
         }
-        else if (node is InterfaceDeclarationSyntax interfaceDecl && interfaceDecl.BaseList != null)
+
+        return $" extends {string.Join(", ", baseTypeNames)}";
+    }
+
+    private static void AppendClosedUnion(StringBuilder sb, INamedTypeSymbol symbol, string name, string fileKey)
+    {
+        var cases = GetClosedUnionCases(symbol).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        foreach (var caseName in cases)
         {
-            foreach (var baseType in interfaceDecl.BaseList.Types)
-            {
-                baseTypes.Add(baseType.Type);
-            }
+            MarkLocalImport(fileKey, caseName, ImportUsage.Type);
         }
-        
-        return baseTypes;
+
+        var union = cases.Length > 0 ? string.Join(" | ", cases) : "never";
+        sb.AppendLine();
+        sb.AppendLine($"export type {name} = {union};");
+    }
+
+    private static IEnumerable<string> GetClosedUnionCases(ITypeSymbol symbol)
+    {
+        if (symbol.IsClosed)
+            return symbol.GetClosedDerivedTypeInfo(CancellationToken.None).ClosedDerivedTypes.SelectMany(GetClosedUnionCases);
+
+        if (symbol is not INamedTypeSymbol namedType)
+            return [];
+
+        if (namedType.IsAbstract)
+        {
+            return ExportedTypeNames.Keys
+                .Where(candidate => SymbolEqualityComparer.Default.Equals(
+                    candidate.BaseType?.OriginalDefinition, namedType.OriginalDefinition))
+                .SelectMany(GetClosedUnionCases);
+        }
+
+        return ExportedTypeNames.TryGetValue(namedType.OriginalDefinition, out var name)
+            ? [name]
+            : [];
     }
 
     private static string GenerateEnum(EnumDeclarationSyntax en, SemanticModel semanticModel)
