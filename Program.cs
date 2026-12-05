@@ -12,18 +12,18 @@ namespace Cs2Ts;
 
 class Program
 {
-    static async Task Main(string[] args)
+    static async Task<int> Main(string[] args)
     {
         if (args.Length == 1 && args[0] is "--version" or "-v")
         {
             Console.WriteLine(GetVersion());
-            return;
+            return 0;
         }
 
         if (args.Length == 0 || args.Any(a => a is "--help" or "-h" or "-?"))
         {
             PrintHelp();
-            return;
+            return 0;
         }
 
         string? outputArg = null;
@@ -37,7 +37,7 @@ class Program
                 if (i + 1 >= args.Length)
                 {
                     Console.Error.WriteLine("Error: --regen-hint requires a value.");
-                    return;
+                    return 0;
                 }
                 regenHintLines.AddRange(SplitHintLines(args[++i]));
             }
@@ -53,18 +53,57 @@ class Program
             {
                 Console.Error.WriteLine($"Error: unexpected argument '{a}'.");
                 PrintHelp();
-                return;
+                return 0;
             }
         }
 
         if (outputArg is null)
         {
             PrintHelp();
-            return;
+            return 0;
         }
 
+        var projectRoot = Directory.GetCurrentDirectory();
+        var sourceFiles = Directory.EnumerateFiles(projectRoot, "*.cs", SearchOption.AllDirectories)
+                                   .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
+                                               !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
+                                               !p.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase));
+
+        var parseOptions = new CSharpParseOptions(LanguageVersion.CSharp15);
+        var parsedFiles = new List<(string RelativePath, SyntaxTree Tree, BaseTypeDeclarationSyntax[] Types)>();
+        foreach (var file in sourceFiles)
+        {
+            var relativePath = Path.GetRelativePath(projectRoot, file);
+            var fileText = await File.ReadAllTextAsync(file);
+            var tree = CSharpSyntaxTree.ParseText(fileText, parseOptions, path: file);
+            var root = await tree.GetRootAsync();
+            var types = root.DescendantNodes().OfType<BaseTypeDeclarationSyntax>()
+                .Where(node => HasConvertToTsAttribute(node.AttributeLists))
+                .ToArray();
+            parsedFiles.Add((relativePath, tree, types));
+        }
+
+        // Resolve inheritance across the whole source directory before generating any files.
+        var compilation = CSharpCompilation.Create("Cs2TsProjectCompilation")
+            .AddReferences(MetadataReference.CreateFromFile(typeof(object).Assembly.Location))
+            .AddSyntaxTrees(parsedFiles.Select(file => file.Tree));
+        var outputFiles = parsedFiles.Where(file => file.Types.Length > 0)
+            .Select(file => (file.RelativePath, file.Types, Model: compilation.GetSemanticModel(file.Tree)))
+            .ToArray();
+
+        foreach (var (relativePath, types, model) in outputFiles)
+        {
+            foreach (var type in types)
+            {
+                TypeScriptGenerator.RegisterType(type, model, relativePath);
+            }
+        }
+
+        if (!TypeScriptGenerator.PrepareClosedHierarchies(compilation))
+            return 1;
+
         var outputRoot = Path.GetFullPath(outputArg);
-        
+
         // Clear the target directory if it exists
         if (Directory.Exists(outputRoot))
         {
@@ -75,97 +114,29 @@ class Program
                 File.Delete(file);
                 Console.WriteLine($"Deleted file: {file}");
             }
-            
+
             // Then clean up empty directories (bottom-up approach)
             CleanEmptyDirectories(outputRoot);
         }
-        
+
         Directory.CreateDirectory(outputRoot);
 
-        var projectRoot = Directory.GetCurrentDirectory();
-        var sourceFiles = Directory.EnumerateFiles(projectRoot, "*.cs", SearchOption.AllDirectories)
-                                   .Where(p => !p.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
-                                               !p.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
-                                               !p.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase));
-
-        var tasks = new List<Task>();
-        var syntaxTrees = new List<SyntaxTree>();
-        var fileToTreeMapping = new Dictionary<string, SyntaxTree>();
-        var fileToRelativePath = new Dictionary<string, string>();
-
-        // First pass: Parse all files and collect SyntaxTrees
-        foreach (var file in sourceFiles)
+        foreach (var (relativePath, types, model) in outputFiles)
         {
-            var relativePath = Path.GetRelativePath(projectRoot, file);
-            var fileText = await File.ReadAllTextAsync(file);
-            var tree = CSharpSyntaxTree.ParseText(fileText, path: file); // Add path for better diagnostics
-            syntaxTrees.Add(tree);
-            fileToTreeMapping[file] = tree;
-            fileToRelativePath[file] = relativePath;
-
-            var root = await tree.GetRootAsync();
-            var registerNodes = root.DescendantNodes().OfType<BaseTypeDeclarationSyntax>()
-                                    .Where(n => HasConvertToTsAttribute(n.AttributeLists));
-            foreach (var node in registerNodes)
-            {
-                var tsRelPath = Path.ChangeExtension(relativePath, ".ts");
-                TypeScriptGenerator.RegisterType(node.Identifier.Text, tsRelPath);
-            }
-        }
-
-        // Build a single compilation with all syntax trees
-        var compilation = CSharpCompilation.Create("Cs2TsProjectCompilation")
-            .AddReferences(MetadataReference.CreateFromFile(typeof(object).Assembly.Location)) // Basic reference
-            // Add other necessary assembly references here for external libraries
-            .AddSyntaxTrees(syntaxTrees);
-
-        // Second pass: generate content using the comprehensive compilation
-        foreach (var file in sourceFiles)
-        {
-            var tree = fileToTreeMapping[file];
-            var relativePath = fileToRelativePath[file];
-            var root = await tree.GetRootAsync();
+            var combinedContent = TypeScriptGenerator.GenerateFile(types, model, relativePath);
+            if (string.IsNullOrWhiteSpace(combinedContent))
+                continue;
 
             var targetPath = Path.Combine(outputRoot, Path.ChangeExtension(relativePath, ".ts"));
-            var targetDir = Path.GetDirectoryName(targetPath)!;
-            Directory.CreateDirectory(targetDir);
-
-            SemanticModel semanticModel = compilation.GetSemanticModel(tree);
-
-            var convertNodes = root.DescendantNodes().OfType<BaseTypeDeclarationSyntax>()
-                                   .Where(n => HasConvertToTsAttribute(n.AttributeLists))
-                                   .ToList();
-
-            if (convertNodes.Count == 0)
-            {
-                continue;
-            }
-
-            var snippets = new List<string>();
-
-            foreach (var node in convertNodes)
-            {
-                var tsContent = TypeScriptGenerator.Generate(node, tree, semanticModel, relativePath).Trim();
-                if (!string.IsNullOrWhiteSpace(tsContent))
-                {
-                    snippets.Add(tsContent);
-                }
-            }
-
-            if (snippets.Count == 0)
-            {
-                continue;
-            }
-
-            var combinedContent = string.Join(Environment.NewLine + Environment.NewLine, snippets);
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
             var fileHeader = BuildFileHeader(regenHintLines);
             await File.WriteAllTextAsync(targetPath, fileHeader + combinedContent);
             Console.WriteLine($"Generated {relativePath} -> {Path.GetRelativePath(projectRoot, targetPath)}");
         }
 
-        // await Task.WhenAll(tasks); // If using tasks, ensure proper management
         Console.WriteLine("TypeScript generation completed successfully.");
         CleanEmptyDirectories(outputRoot);
+        return 0;
     }
 
     static string GetVersion()

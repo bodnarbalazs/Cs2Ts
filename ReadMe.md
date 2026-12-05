@@ -4,6 +4,8 @@ A .NET CLI tool that converts C# classes, records, structs, interfaces, and enum
 
 ## Installation
 
+Cs2Ts 2.0 requires .NET 11.
+
 ```bash
 dotnet tool install --global Balazs.Cs2Ts
 ```
@@ -75,6 +77,23 @@ export interface User {
     id: string;
 }
 ```
+
+## Closed hierarchies in 2.0
+
+For a C# 15 `closed` class or record called `X`, Cs2Ts 2.0 emits `X` as a TypeScript
+union of its concrete cases. The former interface is now `XBase`. Use `X` for
+exhaustive switches and `XBase` to refer to the common fields.
+
+Mark the bases and concrete cases with `[ConvertToTs]`. Give each case a distinct
+literal tag, for example an expression-bodied override of `Type` that returns an
+enum member. The generated case interface keeps the literal type of that member.
+
+A closed intermediate has its own union and base interface. For example,
+`TimerAction` is the union of its timer cases. `TimerActionBase` extends
+`TeaseActionBase`, and the timer case interfaces extend `TimerActionBase`.
+The `TeaseAction` union includes each concrete timer case directly.
+An abstract intermediate without `closed` keeps its interface. Its generated
+concrete cases appear in the enclosing closed union.
 
 ## Attributes
 

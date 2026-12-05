@@ -2,6 +2,8 @@
 Microsoft Visual Studio Solution File, Format Version 12.00
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cs2Ts", "Cs2Ts.csproj", "{A2F3C647-F138-4DE7-8F82-FA98F7BDEA4F}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cs2Ts.Tests", "tests\Cs2Ts.Tests.csproj", "{81291FA0-8A98-4C5F-BC9C-1193B086661F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -12,5 +14,9 @@ Global
 		{A2F3C647-F138-4DE7-8F82-FA98F7BDEA4F}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{A2F3C647-F138-4DE7-8F82-FA98F7BDEA4F}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{A2F3C647-F138-4DE7-8F82-FA98F7BDEA4F}.Release|Any CPU.Build.0 = Release|Any CPU
+		{81291FA0-8A98-4C5F-BC9C-1193B086661F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{81291FA0-8A98-4C5F-BC9C-1193B086661F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{81291FA0-8A98-4C5F-BC9C-1193B086661F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{81291FA0-8A98-4C5F-BC9C-1193B086661F}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal
