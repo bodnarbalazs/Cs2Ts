@@ -247,17 +247,20 @@ internal static class TypeScriptGenerator
         if (ImportsNeeded[fileKey].Count > 0)
         {
             var importSb = new StringBuilder();
-            foreach (var import in ImportsNeeded[fileKey]
+            var statements = ImportsNeeded[fileKey]
                 .OrderBy(kvp => kvp.Key.Name, StringComparer.Ordinal)
-                .ThenBy(kvp => kvp.Key.Alias, StringComparer.Ordinal))
-            {
-                var importName = import.Key.Alias == null ? import.Key.Name : $"{import.Key.Name} as {import.Key.Alias}";
-                var path = GetImportPath(import.Key);
-                var importPath = path == null ? "./" + import.Key.Name : BuildRelativeImportPath(fileKey, path);
-                var usage = import.Value;
-                var importKeyword = (usage & ImportUsage.Value) != 0 ? "import" : "import type";
-                importSb.AppendLine($"{importKeyword} {{ {importName} }} from '{importPath}';");
-            }
+                .ThenBy(kvp => kvp.Key.Alias, StringComparer.Ordinal)
+                .Select(import =>
+                {
+                    var path = GetImportPath(import.Key);
+                    return (
+                        Keyword: (import.Value & ImportUsage.Value) != 0 ? "import" : "import type",
+                        Name: import.Key.Alias == null ? import.Key.Name : $"{import.Key.Name} as {import.Key.Alias}",
+                        Path: path == null ? "./" + import.Key.Name : BuildRelativeImportPath(fileKey, path));
+                })
+                .GroupBy(import => (import.Keyword, import.Path));
+            foreach (var statement in statements)
+                importSb.AppendLine($"{statement.Key.Keyword} {{ {string.Join(", ", statement.Select(import => import.Name))} }} from '{statement.Key.Path}';");
             importSb.AppendLine();
             result = importSb.ToString() + result;
         }
